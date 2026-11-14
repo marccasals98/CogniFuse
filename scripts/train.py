@@ -1551,6 +1551,16 @@ class ArgsParser:
                  "Feature dimensions are read from the saved tensors.",
         )
         self.parser.add_argument(
+            '--word_handcrafted_features_dir', type=str, default=None,
+            help="ADReSSo only: directory from utils/extract_word_handcrafted_features.py. Its per-word "
+                 "features (log1p on durations/pauses, z-scored with the fold's training statistics) are "
+                 "appended to each word's audio embedding. Default None: embeddings only.",
+        )
+        self.parser.add_argument(
+            '--word_handcrafted_test_features_dir', type=str, default=None,
+            help="Handcrafted features of the official test split (statistics still come from training).",
+        )
+        self.parser.add_argument(
             '--precomputed_text_suffix', type=str, default='distil.pt',
             help="Suffix appended to each recording UID for saved text features.",
         )
