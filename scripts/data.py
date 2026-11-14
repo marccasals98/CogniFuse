@@ -1316,7 +1316,94 @@ class PrecomputedADReSSoDataset(PrecomputedADDataset):
 def make_precomputed_dataset(parameters, **kwargs):
     dataset = getattr(parameters, "dataset", "ppa")
     if dataset == "adresso":
+        if getattr(parameters, "word_handcrafted_features_dir", None):
+            return WordHandcraftedADReSSoDataset(parameters, **kwargs)
         return PrecomputedADReSSoDataset(parameters, **kwargs)
     if dataset == "ppa":
         return PrecomputedADDataset(parameters, **kwargs)
     raise ValueError(f"Unknown dataset: {dataset}")
+
+
+class WordHandcraftedADReSSoDataset(PrecomputedADReSSoDataset):
+    """ADReSSo word embeddings plus per-word handcrafted acoustic features.
+
+    Enabled with ``--word_handcrafted_features_dir`` (default None keeps
+    PrecomputedADReSSoDataset unchanged). The directory comes from
+    ``utils/extract_word_handcrafted_features.py`` and holds, per recording,
+    ``<uid>_word_handcrafted.pt`` [words, features] in the same word order as
+    the embeddings, plus ``<uid>_word_handcrafted_mask.pt`` and
+    ``metadata.json`` (feature names).
+
+    The features are appended to the audio embedding of each word, so the
+    model receives [words, audio_dims + features] audio tensors and needs no
+    architecture change; their columns can be attributed one by one.
+
+    Preprocessing: ``log1p`` on the heavy-tailed time features (duration and
+    pauses, which reach tens of seconds), then z-score with the mean/std of
+    the *training recordings of the same fold* (no validation statistics leak
+    into training). Words without valid handcrafted features get all zeros,
+    i.e. the training mean.
+    """
+
+    LOG_FEATURES = ("duration", "pause_before", "pause_after")
+    SUFFIX = "_word_handcrafted.pt"
+
+    def __init__(self, input_parameters, embeddings_dir=None, split="train", fold=None):
+        self.handcrafted_dir = input_parameters.word_handcrafted_features_dir
+        metadata_path = os.path.join(self.handcrafted_dir, "metadata.json")
+        if not os.path.isfile(metadata_path):
+            raise FileNotFoundError(f"Missing handcrafted metadata: {metadata_path}")
+        with open(metadata_path) as handle:
+            self.handcrafted_names = list(json.load(handle)["feature_names"])
+        self.log_columns = [i for i, name in enumerate(self.handcrafted_names) if name in self.LOG_FEATURES]
+        self.handcrafted_mean = self.handcrafted_std = None
+        super().__init__(input_parameters, embeddings_dir=embeddings_dir, split=split, fold=fold)
+        # The parent checks every loaded tensor against feature_shapes, so it keeps
+        # seeing the embedding-only shapes; feature_shapes exposes the widened ones.
+        self.embedding_shapes = self.feature_shapes
+        self.handcrafted_mean, self.handcrafted_std = self.training_statistics()
+        if self.num_files:
+            speech, _, text, _, _ = self[0]
+            self.feature_shapes = (speech.shape, text.shape)
+
+    def load_handcrafted(self, uid, words):
+        features_dir = self.handcrafted_dir
+        if self.split == "test":
+            features_dir = getattr(self.parameters, "word_handcrafted_test_features_dir", None) or features_dir
+        features = torch.load(os.path.join(features_dir, uid + self.SUFFIX), map_location="cpu",
+                              weights_only=True).to(torch.float32)
+        mask = torch.load(os.path.join(features_dir, uid + "_word_handcrafted_mask.pt"),
+                          map_location="cpu", weights_only=True).bool()
+        if features.shape != (words, len(self.handcrafted_names)) or mask.shape != (words,):
+            raise ValueError(f"Handcrafted features of {uid} do not match its {words} words.")
+        features = features.clone()
+        features[:, self.log_columns] = torch.log1p(features[:, self.log_columns].clamp_min(0))
+        return features, mask
+
+    def training_statistics(self):
+        """Mean/std over valid words of the training recordings of this fold."""
+        records = self.index.select("train", self.fold, self.num_folds) if self.fold is not None \
+            else self.index.training
+        rows = []
+        for record in records:
+            features = torch.load(os.path.join(self.handcrafted_dir, record["uid"] + self.SUFFIX),
+                                  map_location="cpu", weights_only=True).to(torch.float32)
+            mask = torch.load(os.path.join(self.handcrafted_dir, record["uid"] + "_word_handcrafted_mask.pt"),
+                              map_location="cpu", weights_only=True).bool()
+            features[:, self.log_columns] = torch.log1p(features[:, self.log_columns].clamp_min(0))
+            rows.append(features[mask])
+        rows = torch.cat(rows)
+        return rows.mean(0), rows.std(0).clamp_min(1e-6)
+
+    def __getitem__(self, index):
+        if self.handcrafted_mean is None:  # parent __init__ probing shapes before statistics exist
+            return super().__getitem__(index)
+        widened, self.feature_shapes = self.feature_shapes, self.embedding_shapes
+        try:
+            speech, label, text, speech_mask, text_mask, *rest = super().__getitem__(index)
+        finally:
+            self.feature_shapes = widened
+        features, valid = self.load_handcrafted(self.segments[index]["uid"], speech.shape[0])
+        features = (features - self.handcrafted_mean) / self.handcrafted_std
+        features[~valid] = 0.0
+        return (torch.cat((speech, features), dim=1), label, text, speech_mask, text_mask, *rest)
