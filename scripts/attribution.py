@@ -17,6 +17,55 @@ Training code is reused unchanged: the checkpoint is loaded with
 ``fold_<k>.json`` (its validation predictions), so only unseen recordings are
 explained. The saved predictions are also used to verify the checkpoint loads
 correctly with this code version.
+
+Per-word handcrafted features: when the checkpoint was trained with
+``--word_handcrafted_features_dir`` (WordHandcraftedADReSSoDataset), the audio
+input is [words, 768 + features]. The features are rebuilt with that dataset
+class (log1p + z-score with the fold's training statistics, zeros for invalid
+words), so the model sees exactly what it saw in validation. Their zero
+baseline is therefore the training mean. Each feature column gets its own
+attribution per word (``attr_hc_<name>``), next to ``attr_audio_embedding``
+(the 768 wav2vec2 dims); ``attr_audio`` stays the sum of both. Note that the
+audio LayerNorm normalises the 768 + features dims together, so a feature
+column after the norm also carries a small share of the vector's mean/std; with
+779 dims this mixing is minor.
+
+Baseline (``--baseline``): ``zero`` (default) is the all-zero raw input.
+``train_mean`` uses, for every word, the mean audio and text vectors over the
+valid words of the fold's *training* recordings (the "average word"; its
+handcrafted part is 0 after the z-score). Use ``train_mean`` for models with a
+LinearAdapter: its LayerNorm receives an almost constant vector at the zero
+baseline, so f(alpha) spikes violently near alpha ~ 0.01 and the attributions
+would describe that artefact instead of the recording.
+``cn_features`` (handcrafted models only) keeps every word's real text and
+wav2vec2 embedding and replaces only its 11 handcrafted values by their mean
+over the *healthy (CN)* training recordings of the fold. The reference is the
+same recording spoken with healthy pauses, rhythm, pitch and loudness, so the
+attributions answer "how much does this word's prosody, instead of a healthy
+speaker's, push the decision" and avoid both an averaged (non-existent) word and
+a reference that mixes healthy and AD speakers. Only the handcrafted columns
+differ from the input, so they receive all the attribution (text and
+wav2vec2 get exactly 0). This baseline is integrated on the raw inputs, with the
+input LayerNorms inside the model: both path ends are real vectors, so the
+norms stay smooth.
+``cn_recordings`` (Expected Gradients, Erion et al. 2021) compares against
+*real healthy recordings*: for every explained recording, ``--num_references``
+CN training recordings of the fold (fixed per uid) are used one at a time as the
+reference, with their own text, wav2vec2 and handcrafted values (only words
+valid in both modalities, repeated cyclically to the explained length: word i
+is compared with the reference's word i). IG is run from each reference and the
+attributions are averaged, so text, audio and every feature are all measured
+against healthy speakers, with real words. Completeness then reads
+sum(attributions) = f(x) - mean_r f(reference_r). Handcrafted rows of words
+without valid features keep their own (zero) value in the reference, so they
+get no attribution. Raw-input path, like ``cn_features``.
+``cn_words`` is the word-matched version: the reference keeps the same words in
+the same order, each one taken from a *healthy speaker saying that same word*.
+For every word, one real occurrence of it (text, wav2vec2 and handcrafted
+values together) is drawn from the fold's CN training recordings; a word no
+healthy speaker said gets a random healthy word instead (reported as
+``reference_word_match``). This is repeated ``--num_references`` times and the
+attributions are averaged (Expected Gradients with word-matched references).
 """
 
 from __future__ import annotations
@@ -25,6 +74,7 @@ import argparse
 import copy
 import csv
 import json
+import zlib
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -36,6 +86,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from scripts.evaluate import file_identity, load_model
+from scripts.data import WordHandcraftedADReSSoDataset, make_precomputed_dataset
 
 
 def gauss_legendre(steps):
@@ -97,6 +148,70 @@ def integrated_gradients(model, audio, text, masks, target, class_ids, steps, ch
             ends[0].item(), ends[1].item())
 
 
+def training_mean_inputs(parameters, features_dir, fold):
+    """Mean audio and text model inputs over the valid words of the fold's training recordings."""
+    dataset = make_precomputed_dataset(parameters, embeddings_dir=str(features_dir), split='train', fold=fold)
+    audio_sum = audio_count = text_sum = text_count = 0
+    for index in range(len(dataset)):
+        audio, _, text, audio_mask, text_mask, *_ = dataset[index]
+        audio_mask, text_mask = audio_mask.bool(), text_mask.bool()
+        audio_sum = audio_sum + audio[audio_mask].sum(0)
+        text_sum = text_sum + text[text_mask].sum(0)
+        audio_count += int(audio_mask.sum())
+        text_count += int(text_mask.sum())
+    return audio_sum / audio_count, text_sum / text_count, len(dataset)
+
+
+def training_cn_handcrafted_mean(parameters, features_dir, fold, handcrafted, cn_id):
+    """Mean z-scored handcrafted vector over the valid words of the fold's CN training recordings."""
+    dataset = make_precomputed_dataset(parameters, embeddings_dir=str(features_dir), split='train', fold=fold)
+    rows, recordings = [], 0
+    for index in range(len(dataset)):
+        speech, label, *_ = dataset[index]
+        if int(label) != cn_id:
+            continue
+        values, valid = handcrafted.load_handcrafted(dataset.segments[index]['uid'], speech.shape[0])
+        rows.append(((values - handcrafted.handcrafted_mean) / handcrafted.handcrafted_std)[valid])
+        recordings += 1
+    return torch.cat(rows).mean(0), recordings
+
+
+def training_cn_recordings(parameters, features_dir, fold, cn_id):
+    """(uid, audio, text) model inputs of the fold's CN training recordings, valid words only."""
+    dataset = make_precomputed_dataset(parameters, embeddings_dir=str(features_dir), split='train', fold=fold)
+    references = []
+    for index in range(len(dataset)):
+        speech, label, text, speech_mask, text_mask, *_ = dataset[index]
+        if int(label) != cn_id:
+            continue
+        valid = speech_mask.bool() & text_mask.bool()
+        references.append((dataset.segments[index]['uid'], speech[valid], text[valid]))
+    return references
+
+
+def normalise_word(word):
+    return word.lower().strip(".,?!;:'\"")
+
+
+def training_cn_word_bank(parameters, features_dir, fold, cn_id):
+    """word -> list of (audio, text) real occurrences in the fold's CN training recordings; plus all of them."""
+    dataset = make_precomputed_dataset(parameters, embeddings_dir=str(features_dir), split='train', fold=fold)
+    bank, everything = {}, []
+    for index in range(len(dataset)):
+        speech, label, text, speech_mask, text_mask, *_ = dataset[index]
+        if int(label) != cn_id:
+            continue
+        uid = dataset.segments[index]['uid']
+        words = read_words(features_dir, uid, speech.shape[0])
+        valid = (speech_mask.bool() & text_mask.bool()).tolist()
+        for position, word in enumerate(words):
+            if valid[position]:
+                occurrence = (speech[position], text[position])
+                bank.setdefault(normalise_word(word), []).append(occurrence)
+                everything.append(occurrence)
+    return bank, everything
+
+
 def read_words(features_dir, uid, tokens):
     metadata_path = Path(features_dir) / f'{uid}_word_metadata.json'
     if not metadata_path.is_file():
@@ -137,6 +252,37 @@ def main(args):
     recordings = fold['predictions'][:args.limit] if args.limit else fold['predictions']
     features_dir = Path(args.features_dir or parameters.precomputed_features_dir)
     audio_suffix, text_suffix = parameters.precomputed_audio_suffix, parameters.precomputed_text_suffix
+    handcrafted = None
+    if getattr(parameters, 'word_handcrafted_features_dir', None):
+        # Same class and fold as validation: identical log1p + training z-score.
+        handcrafted = WordHandcraftedADReSSoDataset(
+            parameters, embeddings_dir=str(features_dir), split='val', fold=fold['fold'])
+        hc_names = handcrafted.handcrafted_names
+    if args.baseline == 'train_mean':
+        audio_mean, text_mean, baseline_recordings = training_mean_inputs(parameters, features_dir, fold['fold'])
+        print(f'Baseline: mean word over {baseline_recordings} training recordings of fold {fold["fold"]}', flush=True)
+    explained = model
+    if args.baseline == 'cn_features':
+        if handcrafted is None:
+            raise ValueError('--baseline cn_features needs a checkpoint trained with --word_handcrafted_features_dir')
+        cn_mean, baseline_recordings = training_cn_handcrafted_mean(
+            parameters, features_dir, fold['fold'], handcrafted, class_ids['cn'])
+        print(f'Baseline: real text/audio, handcrafted = CN mean over {baseline_recordings} CN training '
+              f'recordings of fold {fold["fold"]} (z-scores: {[round(v, 2) for v in cn_mean.tolist()]})', flush=True)
+        # Raw-input path: the norms go back in front of the model for this baseline.
+        explained = lambda a, t, m: model(audio_norm(a), text_norm(t), m)
+    if args.baseline == 'cn_words':
+        word_bank, all_cn_words = training_cn_word_bank(parameters, features_dir, fold['fold'], class_ids['cn'])
+        baseline_recordings = sum(1 for _ in word_bank)  # distinct healthy words
+        print(f'Baseline: word-matched healthy references, {len(all_cn_words)} healthy word occurrences '
+              f'({baseline_recordings} distinct words) in fold {fold["fold"]}', flush=True)
+        explained = lambda a, t, m: model(audio_norm(a), text_norm(t), m)
+    if args.baseline == 'cn_recordings':
+        cn_references = training_cn_recordings(parameters, features_dir, fold['fold'], class_ids['cn'])
+        baseline_recordings = len(cn_references)
+        print(f'Baseline: {args.num_references} of the {baseline_recordings} CN training recordings of fold '
+              f'{fold["fold"]} per explained recording (Expected Gradients)', flush=True)
+        explained = lambda a, t, m: model(audio_norm(a), text_norm(t), m)
 
     output.mkdir(parents=True)
     word_rows, recording_rows, mismatches = [], [], 0
@@ -147,15 +293,76 @@ def main(args):
         audio_mask = load_tensor(features_dir / f'{uid}{Path(audio_suffix).stem}_mask.pt', 'mask')
         text_mask = load_tensor(features_dir / f'{uid}{Path(text_suffix).stem}_mask.pt', 'mask')
         masks = torch.stack((audio_mask, text_mask)).to(device)
+        embedding_dims = audio.shape[1]
+        if handcrafted is not None:
+            hc_values, hc_valid = handcrafted.load_handcrafted(uid, audio.shape[0])
+            hc_raw = torch.load(Path(handcrafted.handcrafted_dir) / f'{uid}{handcrafted.SUFFIX}',
+                                map_location='cpu', weights_only=True).to(torch.float32)
+            hc_values = (hc_values - handcrafted.handcrafted_mean) / handcrafted.handcrafted_std
+            hc_values[~hc_valid] = 0.0
+            audio = torch.cat((audio, hc_values), dim=1)
         with torch.no_grad():
-            audio = (audio_norm(audio.to(device)), audio_norm(torch.zeros_like(audio, device=device)))
-            text = (text_norm(text.to(device)), text_norm(torch.zeros_like(text, device=device)))
-            logits = model(audio[0].unsqueeze(0), text[0].unsqueeze(0), masks.unsqueeze(0))[0]
+            if args.baseline in ('cn_recordings', 'cn_words'):
+                audio, text = (audio.to(device), None), (text.to(device), None)
+            elif args.baseline == 'cn_features':
+                audio_base, text_base = audio.clone(), text
+                audio_base[hc_valid, embedding_dims:] = cn_mean  # words without features keep their (zero) row
+                audio = (audio.to(device), audio_base.to(device))
+                text = (text.to(device), text_base.to(device))
+            else:
+                if args.baseline == 'train_mean':
+                    audio_base, text_base = audio_mean.expand_as(audio), text_mean.expand_as(text)
+                else:
+                    audio_base, text_base = torch.zeros_like(audio), torch.zeros_like(text)
+                audio = (audio_norm(audio.to(device)), audio_norm(audio_base.to(device)))
+                text = (text_norm(text.to(device)), text_norm(text_base.to(device)))
+            logits = explained(audio[0].unsqueeze(0), text[0].unsqueeze(0), masks.unsqueeze(0))[0]
         prediction = int(logits.argmax())
         mismatches += prediction != record['prediction']
-        attr_audio, attr_text, f_input, f_baseline = integrated_gradients(
-            model, audio, text, masks, args.target, class_ids, args.steps, args.chunk)
+        reference_info = {}
+        if args.baseline in ('cn_recordings', 'cn_words'):
+            rng = np.random.default_rng(zlib.crc32(uid.encode()))
+            references = []
+            if args.baseline == 'cn_recordings':
+                chosen = rng.choice(len(cn_references), size=min(args.num_references, len(cn_references)), replace=False)
+                for j in chosen:
+                    ref_uid, ref_audio, ref_text = cn_references[j]
+                    cycle = torch.arange(audio[0].shape[0]) % ref_audio.shape[0]
+                    references.append((ref_uid, ref_audio[cycle], ref_text[cycle]))
+            else:
+                own_words = [normalise_word(w) for w in read_words(features_dir, uid, audio[0].shape[0])]
+                matched = [w in word_bank for w in own_words]
+                reference_info['reference_word_match'] = round(sum(matched) / max(len(matched), 1), 4)
+                for r in range(args.num_references):
+                    picks = []
+                    for w, ok in zip(own_words, matched):
+                        pool = word_bank[w] if ok else all_cn_words
+                        picks.append(pool[rng.integers(len(pool))])
+                    references.append((f'draw{r}', torch.stack([a for a, _ in picks]), torch.stack([t for _, t in picks])))
+            attr_audio = attr_text = 0
+            reference_f, reference_uids = [], []
+            for ref_uid, ref_audio, ref_text in references:
+                audio_base, text_base = ref_audio.to(device), ref_text.to(device)
+                if handcrafted is not None:
+                    no_features = (~hc_valid).to(device)
+                    audio_base[no_features, embedding_dims:] = audio[0][no_features, embedding_dims:]
+                ra, rt, f_input, f_ref = integrated_gradients(
+                    explained, (audio[0], audio_base), (text[0], text_base), masks,
+                    args.target, class_ids, args.steps, args.chunk)
+                attr_audio, attr_text = attr_audio + ra, attr_text + rt
+                reference_f.append(f_ref)
+                reference_uids.append(ref_uid)
+            attr_audio, attr_text = attr_audio / len(references), attr_text / len(references)
+            f_baseline = float(np.mean(reference_f))
+            reference_info = {
+                'reference_prob_ad_mean': round(float(np.mean([1 / (1 + np.exp(-f)) for f in reference_f])), 6),
+                'reference_uids': ' '.join(reference_uids), **reference_info}
+        else:
+            attr_audio, attr_text, f_input, f_baseline = integrated_gradients(
+                explained, audio, text, masks, args.target, class_ids, args.steps, args.chunk)
         word_audio, word_text = attr_audio.sum(-1).cpu(), attr_text.sum(-1).cpu()
+        word_embedding = attr_audio[:, :embedding_dims].sum(-1).cpu()
+        word_hc = attr_audio[:, embedding_dims:].cpu()
         total = (word_audio.sum() + word_text.sum()).item()
         gap = f_input - f_baseline
         error = abs(total - gap) / max(abs(gap), 1e-8)
@@ -170,6 +377,13 @@ def main(args):
                 'attr_text': round(word_text[position].item(), 6),
                 'attr_total': round(word_audio[position].item() + word_text[position].item(), 6),
             })
+            if handcrafted is not None:
+                word_rows[-1]['attr_audio_embedding'] = round(word_embedding[position].item(), 6)
+                word_rows[-1]['hc_valid'] = int(hc_valid[position])
+                for j, name in enumerate(hc_names):
+                    word_rows[-1][f'attr_hc_{name}'] = round(word_hc[position, j].item(), 6)
+                for j, name in enumerate(hc_names):
+                    word_rows[-1][f'value_{name}'] = round(hc_raw[position, j].item(), 5)
         recording_rows.append({
             'uid': uid, 'label': record['label'], 'prediction': prediction,
             'saved_prediction': record['prediction'],
@@ -177,9 +391,13 @@ def main(args):
             'words': len(words), 'f_input': round(f_input, 6), 'f_baseline': round(f_baseline, 6),
             'sum_audio': round(word_audio.sum().item(), 6), 'sum_text': round(word_text.sum().item(), 6),
             'completeness_rel_error': round(error, 6),
+            **reference_info,
         })
+        if handcrafted is not None:
+            recording_rows[-1]['sum_audio_embedding'] = round(word_embedding.sum().item(), 6)
+            recording_rows[-1]['sum_handcrafted'] = round(word_hc.sum().item(), 6)
         print(f'[{index + 1}/{len(recordings)}] {uid}: label={record["label"]} pred={prediction} '
-              f'f(x)-f(0)={gap:.4f} sum_attr={total:.4f} rel_error={error:.2e}', flush=True)
+              f'f(x)-f(base)={gap:.4f} sum_attr={total:.4f} rel_error={error:.2e}', flush=True)
 
     for name, rows in (('words.csv', word_rows), ('recordings.csv', recording_rows)):
         with open(output / name, 'w', newline='') as handle:
@@ -189,13 +407,39 @@ def main(args):
     errors = [row['completeness_rel_error'] for row in recording_rows]
     summary = {
         'method': 'integrated_gradients',
-        'baseline': 'zeros (audio and text raw inputs), integrated after the input LayerNorms',
+        'baseline': {
+            'zero': 'zeros (audio and text raw inputs), integrated after the input LayerNorms',
+            'train_mean': f'train_mean: mean audio/text word over the {baseline_recordings} training recordings '
+                          'of the fold, integrated after the input LayerNorms',
+            'cn_features': f'cn_features: real text and wav2vec2 embeddings; handcrafted features set to their mean '
+                           f'over the {baseline_recordings} CN training recordings of the fold; raw-input path',
+            'cn_recordings': f'cn_recordings (Expected Gradients): {args.num_references} real CN training recordings of the '
+                             f'fold per explained recording (of {baseline_recordings}), words cycled to its length, '
+                             f'attributions averaged; raw-input path',
+            'cn_words': f'cn_words (Expected Gradients, word-matched): {args.num_references} references per recording; each word '
+                        f'replaced by a real occurrence of the same word from the fold\'s CN training recordings (random healthy word '
+                        f'if unseen); attributions averaged; raw-input path',
+        }[args.baseline],
         'target': args.target, 'steps': args.steps, 'integration': 'gauss_legendre',
         'checkpoint': file_identity(args.checkpoint), 'fold_results': str(Path(args.fold_results).resolve()),
         'features_dir': str(features_dir), 'device': device, 'recordings': len(recording_rows),
         'prediction_mismatches_vs_saved': int(mismatches),
         'completeness_rel_error_max': max(errors), 'completeness_rel_error_mean': sum(errors) / len(errors),
     }
+    if handcrafted is not None:
+        columns = {'text': 'attr_text', 'audio_embedding': 'attr_audio_embedding',
+                   **{name: f'attr_hc_{name}' for name in hc_names}}
+        summary['handcrafted_features'] = hc_names
+        summary['handcrafted_features_dir'] = handcrafted.handcrafted_dir
+        summary['handcrafted_baseline'] = {'cn_features': 'CN training mean of the fold',
+                                           'cn_recordings': 'the real values of each healthy reference recording',
+                                           'cn_words': 'the real values of a healthy speaker saying the same word'
+                                           }.get(args.baseline, 'z-score 0 = training mean of the fold')
+        if args.baseline == 'cn_features':
+            summary['cn_handcrafted_mean_zscore'] = dict(zip(hc_names, [round(v, 4) for v in cn_mean.tolist()]))
+        summary['mean_abs_attr_per_valid_word'] = {
+            name: float(np.mean([abs(row[column]) for row in word_rows if row['valid']]))
+            for name, column in columns.items()}
     (output / 'summary.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2), flush=True)
     if mismatches:
@@ -209,6 +453,10 @@ def parse_args():
     parser.add_argument('--output_dir', required=True, help='New directory for words.csv, recordings.csv, summary.json')
     parser.add_argument('--features_dir', default=None, help='Defaults to the checkpoint precomputed_features_dir')
     parser.add_argument('--target', default='ad_minus_cn', choices=['ad_minus_cn', 'ad', 'cn'])
+    parser.add_argument('--baseline', default='zero', choices=['zero', 'train_mean', 'cn_features', 'cn_recordings', 'cn_words'],
+                        help='IG reference input (see the module docstring)')
+    parser.add_argument('--num_references', type=int, default=10,
+                        help='cn_recordings / cn_words: healthy references per explained recording')
     parser.add_argument('--steps', type=int, default=64, help='IG integration steps')
     parser.add_argument('--chunk', type=int, default=16, help='Steps per forward/backward pass')
     parser.add_argument('--limit', type=int, default=0, help='Explain only the first N recordings (0 = all)')
